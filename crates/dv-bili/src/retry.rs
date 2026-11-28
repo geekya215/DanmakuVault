@@ -40,7 +40,14 @@ impl RetryPolicy {
             match op().await {
                 Ok(value) => return Ok(value),
                 Err(err) => {
-                    if !err.is_retryable() || attempt >= self.max_attempts {
+                    // Anti-bot blocks do not clear up within a retry window: one
+                    // retry, then give up so the caller can report the gap fast.
+                    let attempts = if matches!(err, VaultError::RateLimited) {
+                        1
+                    } else {
+                        self.max_attempts
+                    };
+                    if !err.is_retryable() || attempt >= attempts {
                         return Err(err);
                     }
                     attempt += 1;
@@ -53,15 +60,15 @@ impl RetryPolicy {
     }
 
     fn delay_for(&self, attempt: u32, err: &VaultError) -> Duration {
-        // Anti-bot protection needs at least a minute; retrying harder only makes it worse.
+        // Anti-bot protection needs a real pause; a long one just wastes the run.
         let rate_limited = matches!(err, VaultError::RateLimited);
         let base = if rate_limited {
-            Duration::from_secs(60)
+            Duration::from_secs(40)
         } else {
             self.base_delay
         };
         let cap = if rate_limited {
-            Duration::from_secs(300)
+            Duration::from_secs(120)
         } else {
             self.max_delay
         };
@@ -109,6 +116,26 @@ mod tests {
 
         assert_eq!(out.unwrap(), 7);
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rate_limit_retries_only_once() {
+        let calls = Arc::new(AtomicU32::new(0));
+        // A generous max_attempts must not turn an anti-bot block into a long stall.
+        let policy = RetryPolicy::default().with_max_attempts(8);
+        let c = calls.clone();
+        let out: Result<()> = policy
+            .run(|| {
+                let c = c.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Err(VaultError::RateLimited)
+                }
+            })
+            .await;
+
+        assert!(matches!(out, Err(VaultError::RateLimited)));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test(start_paused = true)]

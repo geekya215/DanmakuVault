@@ -37,8 +37,12 @@ struct Totals {
     segments: u32,
     segments_cached: u32,
     segments_empty: u32,
+    segments_at_cap: u32,
     danmaku_added: u64,
     danmaku_seen: u64,
+    legacy_added: u64,
+    legacy_seen: u64,
+    legacy_blocked: bool,
     marked_missing: u64,
 }
 
@@ -163,13 +167,34 @@ pub async fn run(ctx: &Context, args: &SyncArgs) -> Result<()> {
                 totals.segments_empty
             );
         }
+        if totals.segments_at_cap > 0 {
+            println!(
+                "Warning: {} segments hit the 6000-item cap; the legacy XML merge partially compensates",
+                totals.segments_at_cap
+            );
+        }
         println!(
-            "Danmaku added {} · seen {} · marked missing {}",
-            totals.danmaku_added, totals.danmaku_seen, totals.marked_missing
+            "Danmaku added {} · seen {} · legacy XML added {} (seen {}) · marked missing {}",
+            totals.danmaku_added,
+            totals.danmaku_seen,
+            totals.legacy_added,
+            totals.legacy_seen,
+            totals.marked_missing
         );
+        if totals.legacy_blocked {
+            println!(
+                "Warning: the legacy XML endpoint returned -412; this run may be missing danmaku that only list.so serves"
+            );
+        }
         println!("Report {}", report_path.display());
     }
 
+    if totals.legacy_blocked {
+        anyhow::bail!(
+            "Incomplete backup: the legacy XML endpoint was rate-limited (-412). \
+             Wait a while or set DV_COOKIE, then rerun; set sync.include_legacy_xml = false to accept segment-only data"
+        );
+    }
     if totals.videos_failed > 0 || totals.pages_failed > 0 {
         anyhow::bail!("Some videos failed to sync; data that succeeded is kept, and a rerun resumes from where it stopped");
     }
@@ -303,6 +328,17 @@ async fn sync_page(
         };
         let segment = client.segment(&req).await?;
         totals.segments += 1;
+        // The documented per-segment ceiling is 6000. Hitting it means the server
+        // truncated silently; the legacy XML merge below is the only mitigation.
+        if segment.items.len() >= 6_000 {
+            totals.segments_at_cap += 1;
+            tracing::warn!(
+                page = page.page,
+                index,
+                items = segment.items.len(),
+                "segment hit the 6000-item cap; some danmaku may be unreachable"
+            );
+        }
         last_nonempty = !segment.items.is_empty();
         if !last_nonempty {
             totals.segments_empty += 1;
@@ -345,14 +381,66 @@ async fn sync_page(
         index += 1;
     }
 
+    // The protobuf segment endpoint does not always return everything: on some
+    // videos it omits danmaku that `list.so` still serves (observed on both old
+    // and popular videos). Merge the legacy bulk XML in as a second source; the
+    // `(cid, dmid)` key makes the merge idempotent.
+    let mut legacy_failed = false;
+    if cfg.sync.include_legacy_xml && !totals.legacy_blocked {
+        match client.legacy_xml(page.cid).await {
+            Ok(bytes) if !bytes.is_empty() => match dv_export::legacy::parse(&bytes) {
+                Ok(items) if !items.is_empty() => {
+                    let worker = vault.clone();
+                    let cid = page.cid;
+                    let stats =
+                        blocking(move || worker.upsert_danmaku(cid, &items, run_start)).await?;
+                    totals.legacy_added += stats.inserted;
+                    totals.legacy_seen += stats.total();
+                    tracing::debug!(
+                        page = page.page,
+                        seen = stats.total(),
+                        added = stats.inserted,
+                        "legacy XML merged"
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    legacy_failed = true;
+                    tracing::warn!(page = page.page, %err, "legacy XML parse failed");
+                }
+            },
+            Ok(_) => {}
+            Err(dv_core::VaultError::RateLimited) => {
+                // Blocked: stop asking this endpoint for the rest of the run
+                // instead of paying the backoff on every part.
+                legacy_failed = true;
+                if !totals.legacy_blocked {
+                    totals.legacy_blocked = true;
+                    tracing::warn!(
+                        page = page.page,
+                        "legacy XML endpoint is rate-limited (-412); continuing with segment data only"
+                    );
+                }
+            }
+            Err(err) => {
+                legacy_failed = true;
+                tracing::warn!(page = page.page, %err, "legacy XML fetch failed");
+            }
+        }
+    } else if cfg.sync.include_legacy_xml {
+        // Skipped because it is blocked, which still means the part is not fully covered.
+        legacy_failed = true;
+    }
+
     let worker = vault.clone();
     let cid = page.cid;
     let folder = meta.folder_name();
     let page_no = page.page;
     let write_jsonl = cfg.export.write_jsonl;
     let marked = blocking(move || {
-        // Only when every segment was fetched fresh in this run can we determine which danmaku disappeared.
-        let marked = if had_cached {
+        // Tombstones need a full picture: every segment fetched fresh *and* the
+        // legacy XML consulted. Otherwise "not fetched" would look like "deleted".
+        let marked = if had_cached || legacy_failed {
             0
         } else {
             worker.mark_missing(cid, run_start)?

@@ -12,6 +12,7 @@
 //! is in `extras` is preserved verbatim).
 
 pub mod jsonl;
+pub mod legacy;
 pub mod xml;
 
 use dv_core::Danmaku;

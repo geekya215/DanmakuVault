@@ -128,11 +128,6 @@ impl BiliClient {
         Ok(body.to_vec())
     }
 
-    /// Fetch raw bytes with retries.
-    async fn fetch_bytes(&self, url: &str) -> Result<Vec<u8>> {
-        self.retry.run(|| async { self.http_once(url).await }).await
-    }
-
     /// Fetch the JSON `data` field; `code != 0` counts as an API error and takes part in the retry
     /// decision.
     async fn fetch_data(&self, url: &str) -> Result<serde_json::Value> {
@@ -191,9 +186,13 @@ impl BiliClient {
     }
 
     /// The full XML package (already decompressed).
+    ///
+    /// Deliberately single-shot: this endpoint is supplementary, and when it is
+    /// rate-limited (`-412`) retrying with backoff would stall the whole sync.
+    /// The caller degrades to segment-only data and says so.
     pub async fn fetch_legacy_xml(&self, cid: Cid) -> Result<Vec<u8>> {
         let url = format!("{API}/x/v1/dm/list.so?oid={}", cid.get());
-        let bytes = self.fetch_bytes(&url).await?;
+        let bytes = self.http_once(&url).await?;
         if let Some(err) = json_error(&bytes) {
             return Err(err);
         }

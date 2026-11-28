@@ -8,7 +8,7 @@ Back up every danmaku (bullet comment) of a Bilibili video, and export it as XML
 dv init && dv add BV1GJ411x7h7 && dv sync
 ```
 
-- **Complete** — reads the 6-minute protobuf segments, not the capped bulk XML endpoint.
+- **Complete** — merges the 6-minute protobuf segments with the legacy bulk XML; either source can hold danmaku the other omits.
 - **Resumable** — an interrupted run refetches only the segments it is missing.
 - **Non-destructive** — comments removed upstream are tombstoned, never dropped.
 - **Verifiable** — `dv verify` cross-checks the database, the files, and upstream.
@@ -65,6 +65,7 @@ max_retries = 5
 
 [sync]
 probe_extra_segment = true      # probe one more segment past the computed count
+include_legacy_xml = true       # merge list.so, which can hold danmaku the segments omit
 refresh_interval_secs = 21600   # skip parts synced within 6 hours
 
 [export]
@@ -76,9 +77,13 @@ Cookies go in the `DV_COOKIE` environment variable, never in the config file.
 
 ## How it stays honest
 
+Every part is fetched from **two sources**: the protobuf segment endpoint and the legacy bulk XML (`list.so`). Neither is a superset of the other — the segment endpoint can omit danmaku that `list.so` still serves, and the XML is capped by `maxlimit`. Both are parsed into the same model and merged on `(cid, dmid)`, so a merge never duplicates.
+
 `dv verify` re-renders the database as XML and diffs it against the file on disk; `--deep` refetches every segment and compares SHA-256.
 
-Tombstones are written only after **every** segment of a part was fetched successfully in the same run, so "not fetched" is never mistaken for "deleted upstream". A part that was never fully synced uses the resume path; the second sync does a full refetch. Tombstones survive until `dv gc --yes`.
+Tombstones are written only after **every** segment of a part was fetched successfully *and* the legacy XML was consulted in the same run, so "not fetched" is never mistaken for "deleted upstream". A part that was never fully synced uses the resume path; the second sync does a full refetch. Tombstones survive until `dv gc --yes`.
+
+If the legacy endpoint is blocked (`HTTP 412`), sync keeps the segment data, prints a warning, and exits non-zero: an incomplete backup is reported, never silently accepted. Wait a while or set `DV_COOKIE` and rerun, or set `sync.include_legacy_xml = false` to accept segment-only data.
 
 ## Limitations
 

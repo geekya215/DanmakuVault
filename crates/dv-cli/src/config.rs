@@ -70,6 +70,9 @@ pub struct SyncConfig {
     pub retain_missing: bool,
     /// Probe one extra segment after counting segments from the video duration.
     pub probe_extra_segment: bool,
+    /// Also merge the legacy bulk XML (`list.so`), which can expose danmaku the
+    /// protobuf segment endpoint omits.
+    pub include_legacy_xml: bool,
     /// Parts already fully synced are skipped for this interval (seconds); 0 re-checks every time.
     pub refresh_interval_secs: u64,
 }
@@ -81,6 +84,7 @@ impl Default for SyncConfig {
             save_raw_segments: false,
             retain_missing: true,
             probe_extra_segment: true,
+            include_legacy_xml: true,
             refresh_interval_secs: 6 * 3600,
         }
     }
